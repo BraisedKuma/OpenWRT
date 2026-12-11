@@ -17,9 +17,9 @@
 
 1. 打开本仓库的 **Actions** 页
 2. 左侧选择 **「编译 360T7 固件 (hanwckf MTK SDK)」**
-3. 点 **Run workflow**；需要发到 Releases 时把「同时发布到 Releases」勾上
-4. 等编译完成（首次通常要 1～2 小时），在该次运行页面底部的
-   **Artifacts** 里下载 `360T7-hanwckf-<日期>`，里面就是 sysupgrade 固件
+3. 点 **Run workflow**；「同时发布到 Releases」默认勾选，编译成功后会自动发一个 Release
+4. 等编译完成（首次通常要 1～2 小时），在仓库的 **Releases** 里下载固件，
+   也可以在该次运行页面底部的 **Artifacts** 里下载 `360T7-hanwckf-<日期>`
 
 工作流只支持手动触发，不会因为推送代码自动编译。
 

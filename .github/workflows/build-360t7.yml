@@ -1,0 +1,162 @@
+name: 编译 360T7 固件 (hanwckf MTK SDK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "同时发布到 Releases"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/hanwckf/immortalwrt-mt798x.git
+  REPO_BRANCH: openwrt-21.02
+  DEVICE: mt7981-360-t7-108M
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    name: Build Qihoo 360T7
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -y -qq -o Dpkg::Use-Pty=0 -o Acquire::Retries=3 update
+          sudo apt-get -y -qq -o Dpkg::Use-Pty=0 -o Acquire::Retries=3 install \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache cmake cpio curl device-tree-compiler \
+            dos2unix ecj fakeroot fastjar flex gawk gettext genisoimage \
+            gnutls-dev gperf haveged help2man intltool irqbalance jq \
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lrzsz msmtp nano ninja-build \
+            p7zip-full patch pkgconf libpython3-dev python3 python3-pip \
+            python3-cryptography python3-docutils python3-ply \
+            python3-pyelftools python3-requests qemu-utils quilt re2c rsync \
+            scons sharutils squashfs-tools subversion swig texinfo uglifyjs \
+            unzip vim wget xmlto zlib1g-dev zstd xxd \
+            gcc-13 g++-13 gcc-13-multilib g++-13-multilib
+          # Ubuntu 24.04 默认 GCC 为 13；显式钉住，避免将来默认升到 14+
+          # 后 21.02 的 host 工具因 C23 默认规则大面积编译失败。
+          for i in gcc-13 g++-13 gcc-ar-13 gcc-nm-13 gcc-ranlib-13; do
+            sudo ln -svf "$i" "/usr/bin/${i%-13}"
+          done
+          sudo ln -svf /usr/bin/g++ /usr/bin/c++
+          [ -e /usr/include/asm ] || sudo ln -svf "/usr/include/$(gcc -dumpmachine)/asm" /usr/include/asm
+          gcc --version | head -1
+
+      - name: 拉取 hanwckf 源码
+        run: |
+          git clone --depth=1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          cd openwrt
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: 更新并安装 feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成 360T7 配置
+        working-directory: openwrt
+        run: |
+          cp -f defconfig/mt7981-ax3000.config .config
+          # 上游 defconfig 是 MT7981 多设备配置，这里只保留 360T7 (108M)，
+          # 避免一次编译几十台设备、浪费 Actions 时间和磁盘。
+          python3 - <<'PY'
+          import os, re
+          device = os.environ["DEVICE"]
+          keep = f"CONFIG_TARGET_DEVICE_mediatek_mt7981_DEVICE_{device}"
+          keep_pkgs = f"CONFIG_TARGET_DEVICE_PACKAGES_mediatek_mt7981_DEVICE_{device}"
+          lines = []
+          for line in open(".config", encoding="utf-8"):
+              m = re.match(r"CONFIG_TARGET_DEVICE(?:_PACKAGES)?_mediatek_mt7981_DEVICE_", line)
+              if m and not (line.startswith(keep) or line.startswith(keep_pkgs)):
+                  continue
+              lines.append(line)
+          text = "".join(lines)
+          if f"{keep}=y" not in text:
+              raise SystemExit(f"上游 defconfig 中找不到设备 {device}，请检查设备名是否已变更")
+          open(".config", "w", encoding="utf-8").write(text)
+          print(f"已只保留设备: {device}")
+          PY
+          # 本仓库的附加配置（加包/改选项改 config/extra.config）
+          cat ../config/extra.config >> .config
+          make defconfig
+          grep -E "^CONFIG_TARGET_(mediatek|DEVICE)" .config
+
+      - name: 下载源码包
+        working-directory: openwrt
+        run: |
+          make download -j"$(nproc)" || make download -j1 V=s
+          # 清掉下载不完整的小文件，避免编译期报解压错误
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 编译固件
+        working-directory: openwrt
+        run: |
+          echo "开始编译: $(date '+%F %T %Z')"
+          make -j"$(nproc)" || make -j1 V=s
+          echo "编译完成: $(date '+%F %T %Z')"
+
+      - name: 整理固件产物
+        id: organize
+        run: |
+          firmware_dir="openwrt/bin/targets/mediatek/mt7981"
+          test -d "$firmware_dir"
+          mkdir -p artifact
+          # 只收 360T7 的固件和校验文件，不收 packages 目录
+          find "$firmware_dir" -maxdepth 1 -type f \
+            \( -name "*360-t7*" -o -name "sha256sums" -o -name "*.manifest" \
+               -o -name "config.buildinfo" -o -name "feeds.buildinfo" \
+               -o -name "version.buildinfo" \) \
+            -exec cp -v {} artifact/ \;
+          cp -v openwrt/.config artifact/build.config
+          ls -lh artifact/
+          # 必须至少有一个 sysupgrade 固件，否则视为构建异常
+          ls artifact/*sysupgrade* >/dev/null
+          echo "BUILD_DATE=$(date '+%Y%m%d-%H%M')" >> "$GITHUB_ENV"
+
+      - name: 上传固件 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 360T7-hanwckf-${{ env.BUILD_DATE }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 Releases
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="360t7-$(date '+%Y%m%d-%H%M%S')"
+          gh release create "$tag" artifact/* \
+            --title "360T7 固件 $tag" \
+            --notes "Qihoo 360T7 (hanwckf MTK SDK / 108M 大分区) 自动编译固件。
+
+          - 源码: $REPO_URL
+          - 分支: $REPO_BRANCH
+          - 源码提交: $SOURCE_COMMIT
+          - 设备: $DEVICE
+
+          警告: 仅适用于已刷 hanwckf 配套 BL2/U-Boot 的 108M 大分区机器，不要刷到官方主线分区或原厂系统上。刷机前请备份分区和配置。"
